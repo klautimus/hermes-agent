@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from typing import Any
 
 from tools.registry import registry
@@ -83,15 +84,66 @@ _ADVISOR_AGENT_PROMPT = (
 _USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
                    "reasoning_tokens", "api_calls")
 
-# Runtime recursion wall: one advisor consultation per session at a time.
+# Runtime recursion wall: one advisor consultation per session at a time. Values are the
+# ``time.monotonic()`` start of the in-flight run, not a bare flag: a worker abandoned by its
+# caller (tool deadline, /stop, gateway shutdown) cannot be killed in this process, and a bare
+# flag then refused every later consultation in the session with "a consultation is already
+# running" for the rest of the process's life. An entry older than the run budget plus a grace
+# period is an orphan and is reclaimed.
 _ACTIVE_LOCK = threading.Lock()
-_ACTIVE: set[str] = set()
+_ACTIVE: dict[str, float] = {}
 
 # Second wall for paths that mint a NEW session id — notably delegate_task children spawned by
 # the advisor's own agent, which carry a different session id and so slip past the per-session
 # lock. Counted process-wide: while an advisor agent is running, no further consultation starts.
 _AGENT_RUNS_LOCK = threading.Lock()
-_AGENT_RUNS = 0
+_AGENT_RUNS: dict[int, float] = {}
+_RUN_TOKEN = 0
+
+# Grace on top of ``auxiliary.advisor.run_timeout`` before an in-flight run is treated as orphaned
+# (the run's own budget expires first, so only an abandoned worker outlives it).
+_ORPHAN_GRACE_SECONDS = 120.0
+
+
+def _orphan_deadline(cfg: dict) -> float:
+    """Monotonic age past which an in-flight run cannot still be alive."""
+    budget = cfg.get("run_timeout", 600)
+    try:
+        budget = float(budget)
+    except (TypeError, ValueError):
+        budget = 600.0
+    return max(budget, 60.0) + _ORPHAN_GRACE_SECONDS
+
+
+def _reclaim_active_locked(deadline: float) -> None:
+    """Drop session keys whose run has outlived the run budget. Caller holds _ACTIVE_LOCK."""
+    if not _ACTIVE:
+        return
+    now = time.monotonic()
+    for key, started in list(_ACTIVE.items()):
+        if now - started > deadline:
+            _ACTIVE.pop(key, None)
+            logger.warning(
+                "advisor recursion wall: reclaimed orphaned consultation for session %s "
+                "(in flight %.0fs, past the %.0fs run budget + grace) — its worker was "
+                "abandoned by a caller deadline or shutdown and never released the wall",
+                key, now - started, deadline,
+            )
+
+
+def _reclaim_runs_locked(deadline: float) -> None:
+    """Drop process-wide run tokens whose run has outlived the run budget. Caller holds _AGENT_RUNS_LOCK."""
+    if not _AGENT_RUNS:
+        return
+    now = time.monotonic()
+    for token, started in list(_AGENT_RUNS.items()):
+        if now - started > deadline:
+            _AGENT_RUNS.pop(token, None)
+            logger.warning(
+                "advisor recursion wall: reclaimed orphaned advisor agent run %s "
+                "(in flight %.0fs, past the %.0fs run budget + grace)",
+                token, now - started, deadline,
+            )
 
 
 def _check_advisor_available() -> bool:
@@ -461,23 +513,30 @@ def consult_advisor(question: str, context: str = "") -> str:
     if not question or not question.strip():
         return json.dumps({"success": False, "error": "question is required"})
 
+    cfg = _get_advisor_config()
+    deadline = _orphan_deadline(cfg)
     key = _active_key()
     with _ACTIVE_LOCK:
+        _reclaim_active_locked(deadline)
         if key in _ACTIVE:
+            age = time.monotonic() - _ACTIVE[key]
             return json.dumps({
                 "success": False,
                 "error": (
                     "advisor recursion refused: a consultation is already running for this "
-                    "session. The advisor cannot consult itself."
+                    f"session ({age:.0f}s in; run budget {deadline - _ORPHAN_GRACE_SECONDS:.0f}s). "
+                    "The advisor cannot consult itself. If that run was abandoned by a caller "
+                    "deadline, it is reclaimed automatically once the budget plus grace expires."
                 ),
             })
-        _ACTIVE.add(key)
+        _ACTIVE[key] = time.monotonic()
 
-    global _AGENT_RUNS
+    global _RUN_TOKEN
     with _AGENT_RUNS_LOCK:
+        _reclaim_runs_locked(deadline)
         if _AGENT_RUNS:
             with _ACTIVE_LOCK:
-                _ACTIVE.discard(key)
+                _ACTIVE.pop(key, None)
             return json.dumps({
                 "success": False,
                 "error": (
@@ -486,9 +545,10 @@ def consult_advisor(question: str, context: str = "") -> str:
                     "id). Wait for it to finish."
                 ),
             })
-        _AGENT_RUNS += 1
+        _RUN_TOKEN += 1
+        run_token = _RUN_TOKEN
+        _AGENT_RUNS[run_token] = time.monotonic()
 
-    cfg = _get_advisor_config()
     visible = cfg.get("visible_advice", True)
     try:
         try:
@@ -522,9 +582,9 @@ def consult_advisor(question: str, context: str = "") -> str:
         })
     finally:
         with _AGENT_RUNS_LOCK:
-            _AGENT_RUNS = max(0, _AGENT_RUNS - 1)
+            _AGENT_RUNS.pop(run_token, None)
         with _ACTIVE_LOCK:
-            _ACTIVE.discard(key)
+            _ACTIVE.pop(key, None)
 
 
 # Register the tool

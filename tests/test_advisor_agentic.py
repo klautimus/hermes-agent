@@ -8,6 +8,7 @@ tested is the control flow the executor depends on.
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -18,10 +19,10 @@ from tools import advisor as adv
 def clean_guards():
     """Each test starts with no in-flight advisor run and a known config."""
     adv._ACTIVE.clear()
-    adv._AGENT_RUNS = 0
+    adv._AGENT_RUNS.clear()
     yield
     adv._ACTIVE.clear()
-    adv._AGENT_RUNS = 0
+    adv._AGENT_RUNS.clear()
 
 
 @pytest.fixture
@@ -98,7 +99,7 @@ def test_agent_failure_falls_back_and_says_why(cfg, monkeypatch):
 
 def test_session_recursion_is_refused(cfg, monkeypatch):
     _ok_agent(monkeypatch)
-    adv._ACTIVE.add(adv._active_key())
+    adv._ACTIVE[adv._active_key()] = time.monotonic()
 
     payload = json.loads(adv.consult_advisor("decide X"))
 
@@ -106,10 +107,25 @@ def test_session_recursion_is_refused(cfg, monkeypatch):
     assert "recursion refused" in payload["error"]
 
 
+def test_abandoned_run_is_reclaimed_not_refused_forever(cfg, monkeypatch):
+    """A worker abandoned by a caller deadline cannot be killed here, so its wall entry must
+    expire once the run budget plus grace has passed — otherwise every later consultation in
+    the session is refused for the life of the process."""
+    _ok_agent(monkeypatch)
+    key = adv._active_key()
+    budget = adv._orphan_deadline({})            # 600s default + 120s grace
+    adv._ACTIVE[key] = time.monotonic() - budget - 1
+    adv._AGENT_RUNS[1] = time.monotonic() - budget - 1
+
+    payload = json.loads(adv.consult_advisor("decide X"))
+
+    assert payload["success"] is True
+
+
 def test_process_wide_recursion_is_refused_and_does_not_leak(cfg, monkeypatch):
     """Covers delegate_task children, which carry a different session id."""
     _ok_agent(monkeypatch)
-    adv._AGENT_RUNS = 1
+    adv._AGENT_RUNS[1] = time.monotonic()
 
     payload = json.loads(adv.consult_advisor("decide X"))
 
@@ -128,7 +144,7 @@ def test_counters_released_after_a_raising_run(cfg, monkeypatch):
 
     adv.consult_advisor("decide X")
 
-    assert adv._AGENT_RUNS == 0
+    assert not adv._AGENT_RUNS
     assert adv._active_key() not in adv._ACTIVE
 
 

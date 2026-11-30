@@ -826,7 +826,12 @@ DEFAULT_CONFIG = {
         # context; the advisor does the thinking and returns a plan. Timeout is generous —
         # the advisor frequently reasons for minutes on architecture/design briefs.
         # visible_advice: when true the user sees the advisor's guidance in chat; false hides it.
-        "advisor": {**_aux(1800, reasoning_effort=False), "visible_advice": True},
+        "advisor": {**_aux(1800, reasoning_effort=False), "visible_advice": True, "run_timeout": 600},
+        # advisor.run_timeout: wall-clock budget for ONE advisor agent run (tools/advisor.py
+        # reads it; unset falls back to the same 600). It is the advisor's own liveness bound —
+        # distinct from `timeout`, which only caps a single stateless completion — so raise it
+        # when consultations on large repos need longer than ten minutes. `consult_advisor` is
+        # exempt from the generic sequential tool deadline, so nothing else truncates the run.
     },
 
     "display": {
