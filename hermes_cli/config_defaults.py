@@ -827,11 +827,14 @@ DEFAULT_CONFIG = {
         # the advisor frequently reasons for minutes on architecture/design briefs.
         # visible_advice: when true the user sees the advisor's guidance in chat; false hides it.
         "advisor": {**_aux(1800, reasoning_effort=False), "visible_advice": True, "run_timeout": 600},
-        # advisor.run_timeout: wall-clock budget for ONE advisor agent run (tools/advisor.py
-        # reads it; unset falls back to the same 600). It is the advisor's own liveness bound —
-        # distinct from `timeout`, which only caps a single stateless completion — so raise it
-        # when consultations on large repos need longer than ten minutes. `consult_advisor` is
-        # exempt from the generic sequential tool deadline, so nothing else truncates the run.
+        # advisor.run_timeout: SOFT wall-clock budget for ONE advisor agent run (tools/advisor.py
+        # reads it; unset falls back to the same 600). Nothing stops the run when it expires —
+        # `run_budget_seconds` only injects a wrap-up notice at 80% (agent/conversation_loop.py) —
+        # so treat it as "when to tell the model to start concluding", not a hard deadline. What
+        # actually bounds a run is its leaves: max_iterations, the per-call stale detector
+        # (providers.<id>.models.<model>.stale_timeout_seconds), and per-tool deadlines. Distinct
+        # from `timeout`, which caps a single stateless completion. `consult_advisor` is exempt
+        # from the generic sequential tool deadline, so nothing else truncates it.
     },
 
     "display": {

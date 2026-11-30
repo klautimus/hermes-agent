@@ -299,7 +299,14 @@ def _run_advisor_agent(question: str, context: str, cfg: dict) -> tuple[str, dic
         pass
 
     max_iterations = int(cfg.get("max_iterations", 25) or 25)
-    run_budget_seconds = float(cfg.get("run_timeout", 600) or 600)
+    # 0 or negative disables the wrap-up budget (None = unbounded), matching how `timeouts.*` reads a
+    # non-positive value. `or 600` would have silently turned 0 into ten minutes.
+    _raw_budget = cfg.get("run_timeout", 600)
+    try:
+        _budget = float(_raw_budget)
+    except (TypeError, ValueError):
+        _budget = 600.0
+    run_budget_seconds = _budget if _budget > 0 else None
     # "advisor" is always excluded: it holds consult_advisor, and an advisor that can consult
     # itself is an unbounded recursion, not a capability.
     disabled = ["advisor"] + [t for t in (cfg.get("disabled_toolsets") or []) if t != "advisor"]
