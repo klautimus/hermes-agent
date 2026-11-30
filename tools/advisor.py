@@ -100,9 +100,10 @@ _AGENT_RUNS_LOCK = threading.Lock()
 _AGENT_RUNS: dict[int, float] = {}
 _RUN_TOKEN = 0
 
-# Grace on top of ``auxiliary.advisor.run_timeout`` before an in-flight run is treated as orphaned
-# (the run's own budget expires first, so only an abandoned worker outlives it).
-_ORPHAN_GRACE_SECONDS = 120.0
+# Grace on top of ``auxiliary.advisor.run_timeout`` before an in-flight run is treated as orphaned.
+# The run's own budget expires first; the grace covers a final API call that started just before
+# the budget ran out still being inside its own stale allowance.
+_ORPHAN_GRACE_SECONDS = 300.0
 
 
 def _orphan_deadline(cfg: dict) -> float:
@@ -516,6 +517,7 @@ def consult_advisor(question: str, context: str = "") -> str:
     cfg = _get_advisor_config()
     deadline = _orphan_deadline(cfg)
     key = _active_key()
+    stamp = time.monotonic()
     with _ACTIVE_LOCK:
         _reclaim_active_locked(deadline)
         if key in _ACTIVE:
@@ -529,7 +531,7 @@ def consult_advisor(question: str, context: str = "") -> str:
                     "deadline, it is reclaimed automatically once the budget plus grace expires."
                 ),
             })
-        _ACTIVE[key] = time.monotonic()
+        _ACTIVE[key] = stamp
 
     global _RUN_TOKEN
     with _AGENT_RUNS_LOCK:
@@ -584,7 +586,10 @@ def consult_advisor(question: str, context: str = "") -> str:
         with _AGENT_RUNS_LOCK:
             _AGENT_RUNS.pop(run_token, None)
         with _ACTIVE_LOCK:
-            _ACTIVE.pop(key, None)
+            # Only clear OUR stamp: if this run was reclaimed as an orphan and a newer
+            # consultation took the session key, popping by key would delete that one's wall.
+            if _ACTIVE.get(key) == stamp:
+                _ACTIVE.pop(key, None)
 
 
 # Register the tool

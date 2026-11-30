@@ -122,6 +122,29 @@ def test_abandoned_run_is_reclaimed_not_refused_forever(cfg, monkeypatch):
     assert payload["success"] is True
 
 
+def test_finishing_run_does_not_clear_a_newer_wall_entry(cfg, monkeypatch):
+    """If a run was reclaimed as an orphan and a newer consultation took the session key, the
+    older run's cleanup must not delete the newer run's wall."""
+    newer = []
+
+    def fake(question, context, cfg):
+        key = adv._active_key()
+        newer.append(time.monotonic() + 1)
+        adv._ACTIVE[key] = newer[0]   # a newer run took the key while this one was finishing
+        return "answer", {
+            "tools_used": [], "tool_call_count": 0, "iterations": 1, "api_calls": 1,
+            "usage": {"api_calls": 1}, "provider": "gemini", "model": "gemini-4-neon",
+        }
+
+    monkeypatch.setattr(adv, "_run_advisor_agent", fake)
+    monkeypatch.setattr(adv, "_record_advisor_usage", lambda usage: None)
+
+    payload = json.loads(adv.consult_advisor("decide X"))
+
+    assert payload["success"] is True
+    assert adv._ACTIVE[adv._active_key()] == newer[0]
+
+
 def test_process_wide_recursion_is_refused_and_does_not_leak(cfg, monkeypatch):
     """Covers delegate_task children, which carry a different session id."""
     _ok_agent(monkeypatch)
