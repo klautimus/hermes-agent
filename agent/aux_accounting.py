@@ -42,6 +42,16 @@ def reset_accounting_context(token) -> None:
         _accounting.set(None)
 
 
+def current_accounting() -> Optional[tuple]:
+    """The ``(session_db, session_id)`` published for the active turn, or None outside one.
+
+    Public read accessor for callers that need to attribute work to the parent session —
+    e.g. ``tools/advisor.py`` records a forked advisor agent's usage against the same
+    ``session_model_usage`` row set the auxiliary path writes.
+    """
+    return _accounting.get()
+
+
 def record_aux_usage(
     response: Any, task: Optional[str], *, provider: Optional[str] = None,
     base_url: Optional[str] = None,
