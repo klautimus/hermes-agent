@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from typing import Any
@@ -109,6 +110,21 @@ def _interrupted() -> bool:
         return False
 
 
+def _interrupted_payload() -> str:
+    """The one refusal a stopped consultation returns — never partial text dressed as advice."""
+    return json.dumps({"success": False, "error": "advisor consultation interrupted"})
+
+
+def _sleep_unless_interrupted(seconds: float) -> bool:
+    """Sleep in short slices so /stop lands within ~0.5s. Returns True if interrupted."""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < deadline:
+        if _interrupted():
+            return True
+        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+    return _interrupted()
+
+
 def _check_advisor_available() -> bool:
     """Check if the advisor auxiliary task is configured."""
     try:
@@ -139,6 +155,12 @@ def _get_advisor_config() -> dict:
                 continue
             cfg = loader()
             advisor = ((cfg or {}).get("auxiliary") or {}).get("advisor") or {}
+            if advisor and not isinstance(advisor, dict):
+                # A scalar/list here would make every later cfg.get() raise, and consult_advisor
+                # installs the wall before its try block — so fail as "not configured" instead.
+                logger.warning("advisor config is not a mapping (got %s) — ignoring it",
+                               type(advisor).__name__)
+                return {}
             if advisor:
                 return advisor
             logger.warning("advisor config is empty via %s — auxiliary.advisor is not set", loader_name)
@@ -223,6 +245,14 @@ def _finish_run(agent: Any) -> None:
         logger.debug("advisor agent close() failed (non-fatal)", exc_info=True)
 
 
+def _agent_class():
+    """The AIAgent type the fork is built from. A seam: tests patch this instead of shimming
+    ``sys.modules['run_agent']``, which would hand a fake module to anything that imports it
+    while the shim is installed."""
+    from run_agent import AIAgent
+    return AIAgent
+
+
 def _tool_calls_of(agent: Any) -> list[str]:
     """Names of tools the advisor actually called, in order (duplicates preserved)."""
     names: list[str] = []
@@ -258,7 +288,11 @@ def _advisor_role_prompt(cfg: dict) -> str:
 
 def _run_advisor_agent(question: str, context: str, cfg: dict) -> tuple[str, dict]:
     """Run the advisor as a real agent. Returns (text, meta). Raises on failure to run."""
-    from run_agent import AIAgent
+    try:
+        agent_cls = _agent_class()
+    except ImportError as e:
+        # Fail before routing work: a missing AIAgent is a broken install, not a bad route.
+        raise RuntimeError(f"AIAgent import failed: {e}") from e
 
     requested_provider = cfg.get("provider", "")
     requested_model = cfg.get("model", "")
@@ -303,10 +337,10 @@ def _run_advisor_agent(question: str, context: str, cfg: dict) -> tuple[str, dic
     # non-positive value. `or 600` would have silently turned 0 into ten minutes.
     _raw_budget = cfg.get("run_timeout", 600)
     try:
-        _budget = float(_raw_budget)
+        _budget = 600.0 if isinstance(_raw_budget, bool) else float(_raw_budget)
     except (TypeError, ValueError):
         _budget = 600.0
-    run_budget_seconds = _budget if _budget > 0 else None
+    run_budget_seconds = _budget if _budget > 0 and math.isfinite(_budget) else None
     # "advisor" is always excluded: it holds consult_advisor, and an advisor that can consult
     # itself is an unbounded recursion, not a capability.
     disabled = ["advisor"] + [t for t in (cfg.get("disabled_toolsets") or []) if t != "advisor"]
@@ -315,7 +349,7 @@ def _run_advisor_agent(question: str, context: str, cfg: dict) -> tuple[str, dic
     if context:
         user_text += f"\n\nContext provided by the executor:\n{context}"
 
-    agent = AIAgent(
+    agent = agent_cls(
         model=model,
         provider=provider,
         api_key=api_key,
@@ -353,6 +387,11 @@ def _run_advisor_agent(question: str, context: str, cfg: dict) -> tuple[str, dic
         # A transport failure surfaces as final_response containing the provider's error text,
         # with no successful API call behind it. Treat that as a failure — returning it as advice
         # would hand the executor a router error dressed as a strategy.
+        # /stop is the same class of non-answer: the loop can return normally with partial text
+        # (there is no `interrupted` key in the result dict), so the thread's interrupt flag is the
+        # only reliable signal that this text is a stopped run rather than advice.
+        if _interrupted():
+            raise RuntimeError("advisor consultation interrupted by /stop")
         if api_calls <= 0:
             raise RuntimeError(
                 f"advisor agent made no successful API call (provider={provider}, model={model}); "
@@ -385,7 +424,6 @@ def _consult_stateless(question: str, context: str, cfg: dict) -> str:
     ]
 
     # Retry policy — providers that fail individual requests but succeed on retry.
-    import time
 
     max_retries = cfg.get("max_retries", 5)
     base_delay = cfg.get("retry_base_delay", 20.0)
@@ -412,6 +450,11 @@ def _consult_stateless(question: str, context: str, cfg: dict) -> str:
         return False
 
     for attempt in range(max_retries):
+        # /stop must win here too: this loop can sleep 20+40+80+160s while still holding the
+        # consultation wall, so an interrupt check per attempt and a sliced sleep are what keep
+        # the ~1s abort invariant true on the degraded path as well as the agent one.
+        if _interrupted():
+            return _interrupted_payload()
         try:
             from agent.auxiliary_client import call_llm
 
@@ -464,7 +507,8 @@ def _consult_stateless(question: str, context: str, cfg: dict) -> str:
                     "Advisor transient failure (attempt %d/%d, %.1fs backoff): %s",
                     attempt + 1, max_retries, delay, exc,
                 )
-                time.sleep(delay)
+                if _sleep_unless_interrupted(delay):
+                    return _interrupted_payload()
                 continue
 
             logger.exception("Advisor consultation failed")
@@ -495,12 +539,13 @@ def consult_advisor(question: str, context: str = "") -> str:
         return json.dumps({"success": False, "error": "question is required"})
 
     cfg = _get_advisor_config()
+    visible = cfg.get("visible_advice", True)
     key = _active_key()
-    started = time.monotonic()
     global _IN_FLIGHT
     with _WALL_LOCK:
+        now = time.monotonic()
         if _IN_FLIGHT is not None:
-            age = started - float(_IN_FLIGHT["started"])
+            age = max(0.0, now - float(_IN_FLIGHT["started"]))
             same_session = _IN_FLIGHT["key"] == key
             where = ("for this session" if same_session
                      else "in this process (reachable through delegate_task, which mints a fresh session id)")
@@ -512,9 +557,9 @@ def consult_advisor(question: str, context: str = "") -> str:
                     "that run ends — /stop aborts its tool calls, and /restart clears the process."
                 ),
             })
-        _IN_FLIGHT = {"key": key, "started": started}
+        record = {"key": key, "started": now}
+        _IN_FLIGHT = record
 
-    visible = cfg.get("visible_advice", True)
     try:
         try:
             text, meta = _run_advisor_agent(question, context, cfg)
@@ -524,7 +569,7 @@ def consult_advisor(question: str, context: str = "") -> str:
             # the wall, so a stopped consultation would keep the advisor blocked for minutes.
             if _interrupted():
                 logger.info("Advisor consultation interrupted by /stop — not retrying statelessly")
-                return json.dumps({"success": False, "error": "advisor consultation interrupted"})
+                return _interrupted_payload()
             logger.warning("Advisor agent path failed (%s) — falling back to a stateless "
                            "completion, which has NO tools or file access", e, exc_info=True)
             payload = json.loads(_consult_stateless(question, context, cfg))
@@ -551,9 +596,8 @@ def consult_advisor(question: str, context: str = "") -> str:
         })
     finally:
         with _WALL_LOCK:
-            # A new run cannot be installed while ours is present, so the record is ours or None;
-            # the start-time check makes the release safe even if that ever changes.
-            if _IN_FLIGHT is not None and _IN_FLIGHT["started"] == started:
+            # Identity, not value: only the record this call installed may be cleared.
+            if _IN_FLIGHT is record:
                 _IN_FLIGHT = None
 
 

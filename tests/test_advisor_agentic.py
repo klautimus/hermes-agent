@@ -258,3 +258,106 @@ def test_toolset_exclusion_is_only_advisor(monkeypatch):
     assert captured["max_iterations"] == 25
     assert captured["run_budget_seconds"] == 600
     assert meta["model"] == "gemini-4-neon"
+
+
+# --- /stop semantics and config-shape guards (pass 2 of the review, 2026-11-30) ---
+
+
+@pytest.fixture
+def fork_env(monkeypatch):
+    """Stand-in fork class + config layer: _run_advisor_agent runs with no network and no disk.
+
+    Patches the ``_agent_class`` seam rather than shimming ``sys.modules['run_agent']``: a shim
+    hands a fake module to anything that imports run_agent while it is installed, which makes
+    unrelated thread/timing tests elsewhere in the suite flaky.
+    """
+    import hermes_cli.runtime_provider as rp_mod
+    import hermes_cli.config as cfg_mod
+    import hermes_constants as hc_mod
+
+    captured = {}
+
+    class FakeFork:
+        model = "gemini-4-neon"
+        provider = "gemini"
+        base_url = "https://example.invalid"
+        session_api_calls = 1
+        session_input_tokens = 10
+        session_output_tokens = 5
+        session_cache_read_tokens = 0
+        session_cache_write_tokens = 0
+        session_reasoning_tokens = 0
+        session_estimated_cost_usd = 0.0
+        _api_call_count = 1
+
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def run_conversation(self, user_message=None):
+            return {"final_response": "partial answer"}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(adv, "_agent_class", lambda: FakeFork)
+    monkeypatch.setattr(rp_mod, "resolve_runtime_provider", lambda **kw: {
+        "provider": "gemini", "model": "gemini-4-neon",
+        "base_url": "https://example.invalid/v1beta", "api_mode": "chat_completions",
+        "api_key": "test-key",
+    }, raising=False)
+    monkeypatch.setattr(cfg_mod, "load_config_readonly", lambda *a, **k: {}, raising=False)
+    monkeypatch.setattr(hc_mod, "resolve_reasoning_config", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(adv, "_record_advisor_usage", lambda usage: None)
+    return captured
+
+
+def test_stopped_run_is_not_returned_as_advice(fork_env, monkeypatch):
+    """run_conversation returns normally on /stop; that partial text must not become advice."""
+    monkeypatch.setattr(adv, "_interrupted", lambda: True)
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        adv._run_advisor_agent("q", "", {"provider": "gemini", "model": "gemini-4-neon"})
+
+
+def test_run_timeout_is_coerced_without_resurrecting_a_budget(fork_env):
+    cfg = {"provider": "gemini", "model": "gemini-4-neon"}
+    for raw, expected in ((1200, 1200.0), (0, None), (-5, None), (True, 600.0), ("1800", 1800.0)):
+        fork_env.clear()
+        adv._run_advisor_agent("q", "", {**cfg, "run_timeout": raw})
+        assert fork_env["run_budget_seconds"] == expected, raw
+    fork_env.clear()
+    adv._run_advisor_agent("q", "", cfg)                 # unset -> documented default
+    assert fork_env["run_budget_seconds"] == 600.0
+
+
+def test_non_mapping_advisor_config_is_ignored(monkeypatch):
+    import hermes_cli.config as cfg_mod
+
+    broken = {"auxiliary": {"advisor": "not-a-mapping"}}
+    monkeypatch.setattr(cfg_mod, "load_config_readonly", lambda *a, **k: broken, raising=False)
+    monkeypatch.setattr(cfg_mod, "load_config", lambda *a, **k: broken, raising=False)
+
+    assert adv._get_advisor_config() == {}
+
+
+def test_stateless_path_stops_before_calling_anything(monkeypatch):
+    monkeypatch.setattr(adv, "_interrupted", lambda: True)
+    monkeypatch.setattr(adv, "_get_advisor_system_prompt", lambda: "sys")
+    import agent.auxiliary_client as aux
+
+    calls = []
+    monkeypatch.setattr(aux, "call_llm", lambda **kw: calls.append(kw), raising=False)
+
+    payload = json.loads(adv._consult_stateless("q", "", {"provider": "gemini", "model": "gemini-4-neon"}))
+
+    assert payload["success"] is False
+    assert "interrupted" in payload["error"]
+    assert calls == []
+
+
+def test_backoff_sleep_is_interruptible(monkeypatch):
+    monkeypatch.setattr(adv, "_interrupted", lambda: True)
+    started = time.monotonic()
+
+    assert adv._sleep_unless_interrupted(20) is True
+    assert time.monotonic() - started < 1.0
