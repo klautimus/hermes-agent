@@ -84,67 +84,29 @@ _ADVISOR_AGENT_PROMPT = (
 _USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
                    "reasoning_tokens", "api_calls")
 
-# Runtime recursion wall: one advisor consultation per session at a time. Values are the
-# ``time.monotonic()`` start of the in-flight run, not a bare flag: a worker abandoned by its
-# caller (tool deadline, /stop, gateway shutdown) cannot be killed in this process, and a bare
-# flag then refused every later consultation in the session with "a consultation is already
-# running" for the rest of the process's life. An entry older than the run budget plus a grace
-# period is an orphan and is reclaimed.
-_ACTIVE_LOCK = threading.Lock()
-_ACTIVE: dict[str, float] = {}
-
-# Second wall for paths that mint a NEW session id — notably delegate_task children spawned by
-# the advisor's own agent, which carry a different session id and so slip past the per-session
-# lock. Counted process-wide: while an advisor agent is running, no further consultation starts.
-_AGENT_RUNS_LOCK = threading.Lock()
-_AGENT_RUNS: dict[int, float] = {}
-_RUN_TOKEN = 0
-
-# Grace on top of ``auxiliary.advisor.run_timeout`` before an in-flight run is treated as orphaned.
-# The run's own budget expires first; the grace covers a final API call that started just before
-# the budget ran out still being inside its own stale allowance.
-_ORPHAN_GRACE_SECONDS = 300.0
+# Recursion wall: one advisor consultation per process at a time. It is process-wide rather than
+# per-session because the fork runs in this process, on this user's files and tools, and can spawn
+# delegate_task children that carry a fresh session id. A single in-flight record is therefore both
+# necessary and sufficient; it also carries the start time so a refusal can say how long the other
+# run has been going.
+#
+# Deliberately NOT time-based. ``run_budget_seconds`` is a SOFT budget (it only injects a wrap-up
+# notice at 80% — see agent/conversation_loop.py), so a healthy run can legitimately outlive
+# ``auxiliary.advisor.run_timeout``, and reclaiming the wall on a timer would mark a live fork dead
+# and admit a second concurrent run. A fork that is alive but never finishes holds the wall until
+# the process restarts; that is the honest state, and every leaf is already bounded (max_iterations,
+# the per-call stale detector, per-tool deadlines).
+_WALL_LOCK = threading.Lock()
+_IN_FLIGHT: dict[str, Any] | None = None  # {"key": session key, "started": monotonic}
 
 
-def _orphan_deadline(cfg: dict) -> float:
-    """Monotonic age past which an in-flight run cannot still be alive."""
-    budget = cfg.get("run_timeout", 600)
+def _interrupted() -> bool:
+    """Whether /stop has flagged this thread (tools.interrupt is thread-scoped)."""
     try:
-        budget = float(budget)
-    except (TypeError, ValueError):
-        budget = 600.0
-    return max(budget, 60.0) + _ORPHAN_GRACE_SECONDS
-
-
-def _reclaim_active_locked(deadline: float) -> None:
-    """Drop session keys whose run has outlived the run budget. Caller holds _ACTIVE_LOCK."""
-    if not _ACTIVE:
-        return
-    now = time.monotonic()
-    for key, started in list(_ACTIVE.items()):
-        if now - started > deadline:
-            _ACTIVE.pop(key, None)
-            logger.warning(
-                "advisor recursion wall: reclaimed orphaned consultation for session %s "
-                "(in flight %.0fs, past the %.0fs run budget + grace) — its worker was "
-                "abandoned by a caller deadline or shutdown and never released the wall",
-                key, now - started, deadline,
-            )
-
-
-def _reclaim_runs_locked(deadline: float) -> None:
-    """Drop process-wide run tokens whose run has outlived the run budget. Caller holds _AGENT_RUNS_LOCK."""
-    if not _AGENT_RUNS:
-        return
-    now = time.monotonic()
-    for token, started in list(_AGENT_RUNS.items()):
-        if now - started > deadline:
-            _AGENT_RUNS.pop(token, None)
-            logger.warning(
-                "advisor recursion wall: reclaimed orphaned advisor agent run %s "
-                "(in flight %.0fs, past the %.0fs run budget + grace)",
-                token, now - started, deadline,
-            )
+        from tools.interrupt import is_interrupted
+        return bool(is_interrupted())
+    except Exception:
+        return False
 
 
 def _check_advisor_available() -> bool:
@@ -245,6 +207,20 @@ def _record_advisor_usage(usage: dict) -> None:
         )
     except Exception as e:
         logger.debug("Advisor usage recording failed (non-fatal): %s", e)
+
+
+def _finish_run(agent: Any) -> None:
+    """Record the fork's usage, then close it. Runs on success, failure AND interrupt: a run that
+    fails still billed its API calls, and recording only on the happy path hides exactly the spend
+    that most needs to be visible (one interrupted 412k-token consultation cost $3.65)."""
+    try:
+        _record_advisor_usage(_snapshot_usage(agent))
+    except Exception:
+        logger.debug("advisor usage record on close failed (non-fatal)", exc_info=True)
+    try:
+        agent.close()
+    except Exception:
+        logger.debug("advisor agent close() failed (non-fatal)", exc_info=True)
 
 
 def _tool_calls_of(agent: Any) -> list[str]:
@@ -379,10 +355,7 @@ def _run_advisor_agent(question: str, context: str, cfg: dict) -> tuple[str, dic
             raise RuntimeError("advisor agent produced no final response")
         return final, meta
     finally:
-        try:
-            agent.close()
-        except Exception:
-            logger.debug("advisor agent close() failed (non-fatal)", exc_info=True)
+        _finish_run(agent)
 
 
 def _consult_stateless(question: str, context: str, cfg: dict) -> str:
@@ -515,59 +488,42 @@ def consult_advisor(question: str, context: str = "") -> str:
         return json.dumps({"success": False, "error": "question is required"})
 
     cfg = _get_advisor_config()
-    deadline = _orphan_deadline(cfg)
     key = _active_key()
-    stamp = time.monotonic()
-    with _ACTIVE_LOCK:
-        _reclaim_active_locked(deadline)
-        if key in _ACTIVE:
-            age = time.monotonic() - _ACTIVE[key]
+    started = time.monotonic()
+    global _IN_FLIGHT
+    with _WALL_LOCK:
+        if _IN_FLIGHT is not None:
+            age = started - float(_IN_FLIGHT["started"])
+            same_session = _IN_FLIGHT["key"] == key
+            where = ("for this session" if same_session
+                     else "in this process (reachable through delegate_task, which mints a fresh session id)")
             return json.dumps({
                 "success": False,
                 "error": (
-                    "advisor recursion refused: a consultation is already running for this "
-                    f"session ({age:.0f}s in; run budget {deadline - _ORPHAN_GRACE_SECONDS:.0f}s). "
-                    "The advisor cannot consult itself. If that run was abandoned by a caller "
-                    "deadline, it is reclaimed automatically once the budget plus grace expires."
+                    f"advisor recursion refused: an advisor consultation is already running {where} "
+                    f"({age:.0f}s in). The advisor cannot consult itself. It releases the wall when "
+                    "that run ends — /stop aborts its tool calls, and /restart clears the process."
                 ),
             })
-        _ACTIVE[key] = stamp
-
-    global _RUN_TOKEN
-    with _AGENT_RUNS_LOCK:
-        _reclaim_runs_locked(deadline)
-        if _AGENT_RUNS:
-            with _ACTIVE_LOCK:
-                # Same guard as the release in ``finally``: only drop the entry this call wrote.
-                # Between releasing _ACTIVE_LOCK above and taking it again here, another thread
-                # could have claimed the key for a newer run.
-                if _ACTIVE.get(key) == stamp:
-                    _ACTIVE.pop(key, None)
-            return json.dumps({
-                "success": False,
-                "error": (
-                    "advisor recursion refused: an advisor agent run is already in flight in "
-                    "this process (reachable through delegate_task, which mints a fresh session "
-                    "id). Wait for it to finish."
-                ),
-            })
-        _RUN_TOKEN += 1
-        run_token = _RUN_TOKEN
-        _AGENT_RUNS[run_token] = time.monotonic()
+        _IN_FLIGHT = {"key": key, "started": started}
 
     visible = cfg.get("visible_advice", True)
     try:
         try:
             text, meta = _run_advisor_agent(question, context, cfg)
         except Exception as e:
+            # /stop is not a failure to retry: falling through to a stateless completion would
+            # start a second, tool-less call (up to auxiliary.advisor.timeout) while still holding
+            # the wall, so a stopped consultation would keep the advisor blocked for minutes.
+            if _interrupted():
+                logger.info("Advisor consultation interrupted by /stop — not retrying statelessly")
+                return json.dumps({"success": False, "error": "advisor consultation interrupted"})
             logger.warning("Advisor agent path failed (%s) — falling back to a stateless "
                            "completion, which has NO tools or file access", e, exc_info=True)
             payload = json.loads(_consult_stateless(question, context, cfg))
             if payload.get("success"):
                 payload["fallback_reason"] = f"agent path failed: {e}"
             return json.dumps(payload)
-
-        _record_advisor_usage(meta.get("usage") or {})
 
         used = meta.get("tools_used") or []
         if used:
@@ -587,13 +543,11 @@ def consult_advisor(question: str, context: str = "") -> str:
             "tools_used": used,
         })
     finally:
-        with _AGENT_RUNS_LOCK:
-            _AGENT_RUNS.pop(run_token, None)
-        with _ACTIVE_LOCK:
-            # Only clear OUR stamp: if this run was reclaimed as an orphan and a newer
-            # consultation took the session key, popping by key would delete that one's wall.
-            if _ACTIVE.get(key) == stamp:
-                _ACTIVE.pop(key, None)
+        with _WALL_LOCK:
+            # A new run cannot be installed while ours is present, so the record is ours or None;
+            # the start-time check makes the release safe even if that ever changes.
+            if _IN_FLIGHT is not None and _IN_FLIGHT["started"] == started:
+                _IN_FLIGHT = None
 
 
 # Register the tool

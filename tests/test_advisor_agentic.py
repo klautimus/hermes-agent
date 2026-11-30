@@ -18,11 +18,9 @@ from tools import advisor as adv
 @pytest.fixture(autouse=True)
 def clean_guards():
     """Each test starts with no in-flight advisor run and a known config."""
-    adv._ACTIVE.clear()
-    adv._AGENT_RUNS.clear()
+    adv._IN_FLIGHT = None
     yield
-    adv._ACTIVE.clear()
-    adv._AGENT_RUNS.clear()
+    adv._IN_FLIGHT = None
 
 
 @pytest.fixture
@@ -45,17 +43,14 @@ def _ok_agent(monkeypatch, tools=("read_file", "search_files"), text="answer"):
 
 def test_success_is_agentic_and_reports_tools(cfg, monkeypatch):
     _ok_agent(monkeypatch)
-    seen = {}
-    monkeypatch.setattr(adv, "_record_advisor_usage", lambda usage: seen.update(usage))
 
     payload = json.loads(adv.consult_advisor("decide X"))
 
     assert payload["success"] is True
     assert payload["agentic"] is True
     assert payload["tools_used"] == ["read_file", "search_files"]
+    assert payload["provider"] == "gemini" and payload["model"] == "gemini-4-neon"
     assert "[advisor agent] 2 tool call(s) across 2 API call(s)" in payload["advisor_response"]
-    # usage is attributed (task='advisor') — without this the token meter stops counting
-    assert seen.get("input_tokens") == 100
 
 
 def test_transport_failure_is_a_failure_not_advice(cfg, monkeypatch):
@@ -97,88 +92,35 @@ def test_agent_failure_falls_back_and_says_why(cfg, monkeypatch):
     assert "AIAgent import failed" in payload["fallback_reason"]
 
 
-def test_session_recursion_is_refused(cfg, monkeypatch):
+def _hold_wall(key="some-other-session"):
+    adv._IN_FLIGHT = {"key": key, "started": time.monotonic()}
+
+
+def test_same_session_recursion_is_refused(cfg, monkeypatch):
     _ok_agent(monkeypatch)
-    adv._ACTIVE[adv._active_key()] = time.monotonic()
+    _hold_wall(adv._active_key())
 
     payload = json.loads(adv.consult_advisor("decide X"))
 
     assert payload["success"] is False
     assert "recursion refused" in payload["error"]
+    assert "for this session" in payload["error"]
 
 
-def test_abandoned_run_is_reclaimed_not_refused_forever(cfg, monkeypatch):
-    """A worker abandoned by a caller deadline cannot be killed here, so its wall entry must
-    expire once the run budget plus grace has passed — otherwise every later consultation in
-    the session is refused for the life of the process."""
+def test_delegate_child_recursion_is_refused_and_leaves_the_wall_alone(cfg, monkeypatch):
+    """delegate_task children carry a different session id; the process-wide wall catches them,
+    and the refusal must not clear the holder's wall."""
     _ok_agent(monkeypatch)
-    key = adv._active_key()
-    budget = adv._orphan_deadline({})            # 600s default + 120s grace
-    adv._ACTIVE[key] = time.monotonic() - budget - 1
-    adv._AGENT_RUNS[1] = time.monotonic() - budget - 1
-
-    payload = json.loads(adv.consult_advisor("decide X"))
-
-    assert payload["success"] is True
-
-
-def test_finishing_run_does_not_clear_a_newer_wall_entry(cfg, monkeypatch):
-    """If a run was reclaimed as an orphan and a newer consultation took the session key, the
-    older run's cleanup must not delete the newer run's wall."""
-    newer = []
-
-    def fake(question, context, cfg):
-        key = adv._active_key()
-        newer.append(time.monotonic() + 1)
-        adv._ACTIVE[key] = newer[0]   # a newer run took the key while this one was finishing
-        return "answer", {
-            "tools_used": [], "tool_call_count": 0, "iterations": 1, "api_calls": 1,
-            "usage": {"api_calls": 1}, "provider": "gemini", "model": "gemini-4-neon",
-        }
-
-    monkeypatch.setattr(adv, "_run_advisor_agent", fake)
-    monkeypatch.setattr(adv, "_record_advisor_usage", lambda usage: None)
-
-    payload = json.loads(adv.consult_advisor("decide X"))
-
-    assert payload["success"] is True
-    assert adv._ACTIVE[adv._active_key()] == newer[0]
-
-
-def test_runs_wall_refusal_does_not_clear_a_newer_key(cfg, monkeypatch):
-    """The process-wide wall's refusal path releases the session key too; it must only clear
-    the entry this call wrote, never one another thread claimed in between."""
-    _ok_agent(monkeypatch)
-    key = adv._active_key()
-    newer = [time.monotonic() + 1]
-
-    def claim_the_key(deadline):
-        adv._ACTIVE[key] = newer[0]
-
-    monkeypatch.setattr(adv, "_reclaim_runs_locked", claim_the_key)
-    adv._AGENT_RUNS[1] = time.monotonic()
+    _hold_wall("some-other-session")
 
     payload = json.loads(adv.consult_advisor("decide X"))
 
     assert payload["success"] is False
-    assert "already in flight" in payload["error"]
-    assert adv._ACTIVE[key] == newer[0]
+    assert "already running in this process" in payload["error"]
+    assert (adv._IN_FLIGHT or {}).get("key") == "some-other-session"
 
 
-def test_process_wide_recursion_is_refused_and_does_not_leak(cfg, monkeypatch):
-    """Covers delegate_task children, which carry a different session id."""
-    _ok_agent(monkeypatch)
-    adv._AGENT_RUNS[1] = time.monotonic()
-
-    payload = json.loads(adv.consult_advisor("decide X"))
-
-    assert payload["success"] is False
-    assert "already in flight" in payload["error"]
-    # the refused call must not leave its session lock behind
-    assert adv._active_key() not in adv._ACTIVE
-
-
-def test_counters_released_after_a_raising_run(cfg, monkeypatch):
+def test_wall_is_released_after_a_raising_run(cfg, monkeypatch):
     def boom(question, context, cfg):
         raise RuntimeError("kaboom")
 
@@ -187,8 +129,54 @@ def test_counters_released_after_a_raising_run(cfg, monkeypatch):
 
     adv.consult_advisor("decide X")
 
-    assert not adv._AGENT_RUNS
-    assert adv._active_key() not in adv._ACTIVE
+    assert adv._IN_FLIGHT is None
+
+
+def test_interrupted_run_does_not_retry_statelessly(cfg, monkeypatch):
+    """/stop must release the wall, not start a second tool-less call that holds it for minutes."""
+    def boom(question, context, cfg):
+        raise RuntimeError("advisor agent produced no final response")
+
+    monkeypatch.setattr(adv, "_run_advisor_agent", boom)
+    monkeypatch.setattr(adv, "_interrupted", lambda: True)
+    attempted = []
+    monkeypatch.setattr(adv, "_consult_stateless", lambda q, c, cfg: attempted.append(q) or "{}")
+
+    payload = json.loads(adv.consult_advisor("decide X"))
+
+    assert attempted == []
+    assert payload["success"] is False
+    assert "interrupted" in payload["error"]
+    assert adv._IN_FLIGHT is None
+
+
+def test_usage_is_recorded_even_when_the_run_fails(monkeypatch):
+    """A failed run still billed its API calls; recording only on success hides that spend."""
+    class ForkRecord:
+        model = "gemini-4-neon"
+        provider = "gemini"
+        base_url = "https://example.invalid"
+        session_api_calls = 3
+        session_input_tokens = 1000
+        session_output_tokens = 20
+        session_cache_read_tokens = 0
+        session_cache_write_tokens = 0
+        session_reasoning_tokens = 5
+        session_estimated_cost_usd = 0.5
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    fork = ForkRecord()
+    seen = {}
+    monkeypatch.setattr(adv, "_record_advisor_usage", lambda usage: seen.update(usage))
+
+    adv._finish_run(fork)
+
+    assert seen["input_tokens"] == 1000
+    assert seen["api_calls"] == 3
+    assert fork.closed is True
 
 
 def test_empty_question_is_rejected(cfg, monkeypatch):

@@ -854,12 +854,13 @@ def _resolve_sequential_tool_timeout() -> float | None:
 # one run).
 # ``manage_connections`` waits on the connection operation's own deadline; the generic deadline
 # would return tool_timeout while its approval card is still open.
-# ``consult_advisor`` supervises its own liveness (``auxiliary.advisor.run_timeout`` bounds the
-# advisor agent, and the advisor's own stale detector bounds each call). Under the generic 420 s
-# deadline a real consultation on a large repo timed out mid-run (measured 2026-11-30: 17 API
+# ``consult_advisor`` is exempt for the same class of reason: it runs a whole second agent whose
+# leaves are already bounded (max_iterations, the per-call stale detector, per-tool deadlines), and
+# `auxiliary.advisor.run_timeout` is only a SOFT wrap-up budget — it cannot stop a run. Under the
+# generic 420 s deadline a real consultation was abandoned mid-run (measured 2026-11-30: 17 API
 # calls, 412k-token context, still working at 420 s), the executor got "timed out after 420.0s"
-# while the orphaned run kept going, and the abandoned worker held the advisor's recursion wall
-# so every retry returned "a consultation is already running for this session".
+# while the orphaned fork kept billing, and every retry was refused because that fork still held the
+# advisor's recursion wall.
 _SEQUENTIAL_DEADLINE_EXEMPT_TOOLS = frozenset({"delegate_task", "manage_connections", "consult_advisor"})
 
 
