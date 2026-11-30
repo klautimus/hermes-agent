@@ -145,6 +145,26 @@ def test_finishing_run_does_not_clear_a_newer_wall_entry(cfg, monkeypatch):
     assert adv._ACTIVE[adv._active_key()] == newer[0]
 
 
+def test_runs_wall_refusal_does_not_clear_a_newer_key(cfg, monkeypatch):
+    """The process-wide wall's refusal path releases the session key too; it must only clear
+    the entry this call wrote, never one another thread claimed in between."""
+    _ok_agent(monkeypatch)
+    key = adv._active_key()
+    newer = [time.monotonic() + 1]
+
+    def claim_the_key(deadline):
+        adv._ACTIVE[key] = newer[0]
+
+    monkeypatch.setattr(adv, "_reclaim_runs_locked", claim_the_key)
+    adv._AGENT_RUNS[1] = time.monotonic()
+
+    payload = json.loads(adv.consult_advisor("decide X"))
+
+    assert payload["success"] is False
+    assert "already in flight" in payload["error"]
+    assert adv._ACTIVE[key] == newer[0]
+
+
 def test_process_wide_recursion_is_refused_and_does_not_leak(cfg, monkeypatch):
     """Covers delegate_task children, which carry a different session id."""
     _ok_agent(monkeypatch)

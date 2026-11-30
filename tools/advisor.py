@@ -538,7 +538,11 @@ def consult_advisor(question: str, context: str = "") -> str:
         _reclaim_runs_locked(deadline)
         if _AGENT_RUNS:
             with _ACTIVE_LOCK:
-                _ACTIVE.pop(key, None)
+                # Same guard as the release in ``finally``: only drop the entry this call wrote.
+                # Between releasing _ACTIVE_LOCK above and taking it again here, another thread
+                # could have claimed the key for a newer run.
+                if _ACTIVE.get(key) == stamp:
+                    _ACTIVE.pop(key, None)
             return json.dumps({
                 "success": False,
                 "error": (
